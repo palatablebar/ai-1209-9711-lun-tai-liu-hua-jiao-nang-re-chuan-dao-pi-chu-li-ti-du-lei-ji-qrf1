@@ -35,6 +35,16 @@ CREATE TABLE IF NOT EXISTS audit_events (
     event_id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, ref_id TEXT NOT NULL,
     policy_version TEXT NOT NULL, revision INTEGER NOT NULL, detail_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS batch_sources (
+    batch_id TEXT PRIMARY KEY, press_id TEXT NOT NULL, policy_version TEXT NOT NULL,
+    window_start_ms INTEGER NOT NULL, window_end_ms INTEGER NOT NULL, micro_batch_size INTEGER,
+    payload_json TEXT NOT NULL, source_digest TEXT NOT NULL, created_seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recovery_runs (
+    recovery_id TEXT PRIMARY KEY, retracted_batch_id TEXT NOT NULL, policy_version TEXT NOT NULL,
+    base_revision INTEGER NOT NULL, request_digest TEXT NOT NULL, status TEXT NOT NULL,
+    detail_json TEXT NOT NULL, created_seq INTEGER NOT NULL
+);
 """
 
 
@@ -293,6 +303,177 @@ class VulcanLedgerStore:
                 return res
             except Exception:
                 self._conn.execute("ROLLBACK")
+                raise
+
+    def save_batch_source(
+        self, *, batch_id: str, press_id: str, policy_version: str,
+        window_start_ms: int, window_end_ms: int, micro_batch_size: int | None,
+        payload_json: str, source_digest: str,
+    ) -> None:
+        """Persist the raw telemetry bundle so a retracted suffix can be recomputed."""
+        with self._lock:
+            seq = self._next_seq()
+            self._conn.execute(
+                "INSERT OR REPLACE INTO batch_sources VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (batch_id, press_id, policy_version, window_start_ms, window_end_ms,
+                 micro_batch_size, payload_json, source_digest, seq),
+            )
+
+    def get_batch_source(self, batch_id: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM batch_sources WHERE batch_id = ?", (batch_id,)
+            ).fetchone()
+
+    def get_batch(self, batch_id: str) -> BatchCommitRecord | None:
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT * FROM batch_commits WHERE batch_id = ?", (batch_id,)
+            ).fetchone()
+        if r is None:
+            return None
+        return BatchCommitRecord(
+            batch_id=r["batch_id"], press_id=r["press_id"], policy_version=r["policy_version"],
+            revision=int(r["revision"]), checkpoint_id=r["checkpoint_id"], payload_digest=r["payload_digest"],
+            status=r["status"], verdict=r["verdict"], cure_eq=float(r["cure_eq"]), created_seq=int(r["created_seq"]),
+        )
+
+    def get_checkpoint(self, checkpoint_id: str) -> CheckpointState | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM checkpoints WHERE checkpoint_id = ?", (checkpoint_id,)
+            ).fetchone()
+        return self._row_to_checkpoint(row) if row is not None else None
+
+    def get_recovery_run(self, recovery_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM recovery_runs WHERE recovery_id = ?", (recovery_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "recovery_id": row["recovery_id"],
+            "retracted_batch_id": row["retracted_batch_id"],
+            "policy_version": row["policy_version"],
+            "base_revision": int(row["base_revision"]),
+            "request_digest": row["request_digest"],
+            "status": row["status"],
+            "detail": json.loads(row["detail_json"]),
+            "created_seq": int(row["created_seq"]),
+        }
+
+    def apply_recovery(
+        self, *, recovery_id: str, retracted_batch_id: str, policy_version: str,
+        expected_revision: int, request_digest: str, entries: list[dict], scope_mode: str = "full",
+    ) -> dict:
+        """Atomically restore recomputed batch accounts under the revision fence.
+
+        A repeated ``recovery_id`` with the same request digest is a retry and
+        returns ``deduplicated`` without posting anything. A stale revision or
+        superseded/frozen policy aborts the whole transaction, so old recomputed
+        results can never overwrite a newer process-version ledger.
+        """
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM recovery_runs WHERE recovery_id = ?", (recovery_id,)
+                ).fetchone()
+                if existing is not None:
+                    if existing["request_digest"] != request_digest:
+                        raise OptimisticLockError(
+                            f"recovery {recovery_id} request digest mismatch on retry"
+                        )
+                    detail = json.loads(existing["detail_json"])
+                    self._conn.execute("COMMIT")
+                    return {
+                        "status": "deduplicated",
+                        "recovery_id": recovery_id,
+                        "revision_after": int(detail.get("revision_after", existing["base_revision"])),
+                        "applied_batch_ids": tuple(detail.get("applied_batch_ids", ())),
+                    }
+
+                cur_rev = self._check_rev(expected_revision)
+                active_row = self._conn.execute(
+                    "SELECT * FROM policy_versions WHERE active = 1 LIMIT 1"
+                ).fetchone()
+                if active_row is None or bool(active_row["frozen"]):
+                    raise FrozenPolicyError("active policy is missing or frozen")
+                if policy_version != active_row["policy_version"]:
+                    raise FrozenPolicyError(
+                        f"recovery targets policy {policy_version} but active is "
+                        f"{active_row['policy_version']}; stale results cannot overwrite the new ledger"
+                    )
+
+                applied: list[str] = []
+                checkpoint_ids: list[str] = []
+                final_rev = cur_rev
+                for idx, entry in enumerate(entries):
+                    bid = entry["batch_id"]
+                    target = self._conn.execute(
+                        "SELECT batch_id FROM batch_commits WHERE batch_id = ?", (bid,)
+                    ).fetchone()
+                    if target is None:
+                        raise ValueError(f"recovery entry references unknown batch_id: {bid}")
+                    new_rev = cur_rev + idx + 1
+                    seq = self._next_seq()
+                    ckpt_id = f"ckpt-{seq:04d}"
+                    self._insert_checkpoint_row(
+                        ckpt_id, policy_version, new_rev, int(entry["step_index"]),
+                        tuple(entry["weights"]), float(entry["bias"]),
+                        float(entry["cumulative_eta"]), seq,
+                    )
+                    self._conn.execute(
+                        "UPDATE batch_commits SET press_id = ?, policy_version = ?, revision = ?, "
+                        "checkpoint_id = ?, payload_digest = ?, status = 'committed', verdict = ?, cure_eq = ? "
+                        "WHERE batch_id = ?",
+                        (
+                            entry["press_id"], policy_version, new_rev, ckpt_id,
+                            entry["payload_digest"], entry["verdict"], float(entry["cure_eq"]), bid,
+                        ),
+                    )
+                    self._append_audit(
+                        "batch_recovered", bid, policy_version, new_rev,
+                        {
+                            "recovery_id": recovery_id, "retracted_batch": retracted_batch_id,
+                            "verdict": entry["verdict"], "cure_eq": round(float(entry["cure_eq"]), 8),
+                            "checkpoint_id": ckpt_id, "scope_mode": scope_mode,
+                        },
+                    )
+                    applied.append(bid)
+                    checkpoint_ids.append(ckpt_id)
+                    final_rev = new_rev
+
+                self._set_rev(final_rev)
+                detail = {
+                    "scope_mode": scope_mode,
+                    "applied_batch_ids": applied,
+                    "checkpoint_ids": checkpoint_ids,
+                    "revision_after": final_rev,
+                }
+                seq = self._next_seq()
+                self._conn.execute(
+                    "INSERT INTO recovery_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (recovery_id, retracted_batch_id, policy_version, cur_rev, request_digest,
+                     "applied", json.dumps(detail, sort_keys=True), seq),
+                )
+                self._append_audit(
+                    "recovery_applied", recovery_id, policy_version, final_rev,
+                    {"retracted_batch": retracted_batch_id, **detail},
+                )
+                self._conn.execute("COMMIT")
+                return {
+                    "status": "applied",
+                    "recovery_id": recovery_id,
+                    "revision_before": cur_rev,
+                    "revision_after": final_rev,
+                    "applied_batch_ids": tuple(applied),
+                    "checkpoint_ids": tuple(checkpoint_ids),
+                }
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
 
     def list_batches(self, limit: int = 50) -> list[BatchCommitRecord]:

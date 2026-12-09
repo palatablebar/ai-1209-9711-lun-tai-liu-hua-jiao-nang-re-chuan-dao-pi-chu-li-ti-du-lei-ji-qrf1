@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from bladder_cure_grad.retraction_reconcile.contracts import UnderCureWarning
+
 
 @dataclass(frozen=True, slots=True)
 class BatchPipelineConfig:
@@ -48,3 +50,4 @@ class AuditTrailReport:
     events: tuple[dict, ...]
     frozen_count: int
     retracted_count: int
+    warnings: tuple[UnderCureWarning, ...] = ()

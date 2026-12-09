@@ -17,5 +17,13 @@
   "outlier_z_threshold": 4.5,
   "long_tail_z_threshold": 2.4,
   "long_tail_weight": 0.35,
-  "parity_tolerance": 1e-7
+  "parity_tolerance": 1e-7,
+  "recovery_budget": {
+    "max_elapsed_ms": 30000.0,
+    "max_peak_memory_kib": 262144.0,
+    "max_batches": 10000,
+    "max_samples": 200000,
+    "spike_z_threshold": 4.5,
+    "spike_min_group_size": 3
+  }
 }

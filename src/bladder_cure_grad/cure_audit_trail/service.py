@@ -1,6 +1,6 @@
 """End-to-end curing batch orchestration, parity reconciliation, and audit trail."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 import hashlib
 import json
 from typing import Iterable
@@ -9,6 +9,17 @@ from bladder_cure_grad.cavity_zero_mask.service import CavityZeroMasker
 from bladder_cure_grad.cure_eta_accum.service import CureEtaAccumulator
 from bladder_cure_grad.press_cycle_in.contracts import CuringProbeSample, CycleWindowConfig
 from bladder_cure_grad.press_cycle_in.service import PressCycleIngestor
+from bladder_cure_grad.retraction_reconcile.contracts import (
+    RecoveryBudget,
+    RecoveryPlan,
+    RecoveryReport,
+    UnderCureWarning,
+)
+from bladder_cure_grad.retraction_reconcile.service import (
+    BatchSourceRegistry,
+    RetractionReconciler,
+    WarningBoard,
+)
 from bladder_cure_grad.thermal_exact_red.service import FixedScaleThermalReducer
 from bladder_cure_grad.undercure_arbiter.service import UndercureArbiter
 from bladder_cure_grad.vulcan_ledger_wal.contracts import FrozenPolicyError, PolicySnapshot
@@ -36,10 +47,61 @@ class CureAuditCoordinator:
         self._accumulator = accumulator or CureEtaAccumulator()
         self._arbiter = arbiter or UndercureArbiter()
         self._reconciliations: dict[str, ReconciliationRecord] = {}
+        self._source_registry = BatchSourceRegistry(ledger)
+        self._warning_board = WarningBoard()
+        self._reconciler = RetractionReconciler(
+            ledger,
+            masker=self._masker,
+            reducer=self._reducer,
+            accumulator=self._accumulator,
+            arbiter=self._arbiter,
+            sources=self._source_registry,
+            warnings=self._warning_board,
+        )
+        self._retraction_scopes: dict[str, tuple[str, ...]] = {}
 
     @property
     def ledger(self) -> VulcanLedgerStore:
         return self._ledger
+
+    @property
+    def source_registry(self) -> BatchSourceRegistry:
+        return self._source_registry
+
+    @property
+    def warning_board(self) -> WarningBoard:
+        return self._warning_board
+
+    @property
+    def warnings(self) -> tuple[UnderCureWarning, ...]:
+        return tuple(self._warning_board.list())
+
+    @property
+    def reconciler(self) -> RetractionReconciler:
+        return self._reconciler
+
+    def register_batch_source(
+        self,
+        batch_id: str,
+        *,
+        press_id: str,
+        samples: Iterable[CuringProbeSample],
+        window_start_ms: int,
+        window_end_ms: int,
+        micro_batch_size: int | None = None,
+        policy_version: str | None = None,
+    ):
+        """Retain raw telemetry for later retraction-triggered recomputation."""
+        active = self._ledger.active_policy()
+        return self._source_registry.register(
+            batch_id=batch_id,
+            press_id=press_id,
+            samples=samples,
+            window_start_ms=window_start_ms,
+            window_end_ms=window_end_ms,
+            micro_batch_size=micro_batch_size,
+            policy_version=policy_version or active.policy_version,
+        )
 
     def _compute_payload_digest(
         self, batch_id: str, press_id: str, policy_version: str, reduction_digest: str, valid_count: int
@@ -68,13 +130,19 @@ class CureAuditCoordinator:
         exp_rev = expected_revision if expected_revision is not None else self._ledger.current_revision()
         checkpoint = self._ledger.latest_checkpoint(active_policy.policy_version)
         chunk_sz = micro_batch_size or self._config.micro_batch_size
+        sample_list = list(samples)
         win_cfg = CycleWindowConfig(
             window_start_ms=window_start_ms, window_end_ms=window_end_ms,
             allow_late_ms=self._config.window_allow_late_ms, micro_batch_size=chunk_sz,
             pad_to_multiple=self._config.pad_to_multiple,
         )
+        self._source_registry.register(
+            batch_id=batch_id, press_id=press_id, samples=sample_list,
+            window_start_ms=window_start_ms, window_end_ms=window_end_ms,
+            micro_batch_size=chunk_sz, policy_version=active_policy.policy_version,
+        )
         plan = PressCycleIngestor(win_cfg).ingest_batch(
-            batch_id=batch_id, press_id=press_id, policy_version=active_policy.policy_version, raw_samples=list(samples)
+            batch_id=batch_id, press_id=press_id, policy_version=active_policy.policy_version, raw_samples=sample_list
         )
         masked = self._masker.apply_mask(plan, active_policy)
         reduction = self._reducer.reduce_batch(masked, active_policy)
@@ -109,6 +177,23 @@ class CureAuditCoordinator:
             reduction_digest=reduction.reduction_digest, frozen_flag=False,
         )
         self._reconciliations[batch_id] = record
+        if decision.verdict == "undercure_blocked":
+            self._warning_board.upsert(
+                UnderCureWarning(
+                    warning_id=f"warn-{batch_id}",
+                    batch_id=batch_id,
+                    press_id=press_id,
+                    policy_version=active_policy.policy_version,
+                    revision=receipt.revision,
+                    severity="block",
+                    verdict=decision.verdict,
+                    cure_eq=round(decision.effective_cure_eq, 8),
+                    threshold=active_policy.undercure_min_eq,
+                    status="active",
+                    reason=decision.reason,
+                    updated_seq=receipt.revision,
+                )
+            )
         return record
 
     def publish_policy(self, policy: PolicySnapshot, expected_revision: int | None = None) -> PolicySnapshot:
@@ -123,14 +208,117 @@ class CureAuditCoordinator:
                 self._reconciliations[bid] = replace(self._reconciliations[bid], commit_status="frozen", frozen_flag=True)
         return res
 
-    def retract_batch(self, batch_id: str, expected_revision: int | None = None, reason: str = "late_retraction") -> dict:
+    def retract_batch(
+        self,
+        batch_id: str,
+        expected_revision: int | None = None,
+        reason: str = "late_retraction",
+        *,
+        reconcile: bool = False,
+        recovery_id: str | None = None,
+        recovery_budget: RecoveryBudget | None = None,
+        spike_filter_enabled: bool = True,
+    ) -> dict:
+        """Retract a batch, propagate the freeze, and optionally run the
+        recompute reconciliation that restores the clean surviving suffix."""
         rev = expected_revision if expected_revision is not None else self._ledger.current_revision()
         res = self._ledger.retract_batch(batch_id=batch_id, expected_revision=rev, reason=reason)
-        for bid in [batch_id, *res.get("frozen_batches", ())]:
+        frozen_ids = tuple(res.get("frozen_batches", ()))
+        self._retraction_scopes[batch_id] = frozen_ids
+        for bid in [batch_id, *frozen_ids]:
             if bid in self._reconciliations:
                 new_status = "retracted" if bid == batch_id else "frozen"
                 self._reconciliations[bid] = replace(self._reconciliations[bid], commit_status=new_status, frozen_flag=True)
+        self._warning_board.mark(batch_id, "retracted", reason=f"batch retracted: {reason}")
+
+        if reconcile:
+            report = self.reconcile_retraction(
+                batch_id,
+                recovery_id=recovery_id,
+                budget=recovery_budget,
+                expected_revision=res["revision"],
+                candidate_ids=frozen_ids,
+                spike_filter_enabled=spike_filter_enabled,
+            )
+            res["recovery"] = asdict(report) if isinstance(report, RecoveryReport) else asdict(report)
         return res
+
+    # -- Retraction-triggered recompute reconciliation ----------------------
+
+    def plan_recovery(
+        self,
+        retracted_batch_id: str,
+        *,
+        recovery_id: str | None = None,
+        budget: RecoveryBudget | None = None,
+        expected_revision: int | None = None,
+        candidate_ids: Iterable[str] | None = None,
+        spike_filter_enabled: bool = True,
+    ) -> RecoveryPlan:
+        """Read-only clean recompute, split parity, and scope adjudication."""
+        return self._reconciler.plan_recovery(
+            retracted_batch_id,
+            recovery_id=recovery_id,
+            budget=budget,
+            expected_revision=expected_revision,
+            candidate_ids=tuple(candidate_ids) if candidate_ids is not None else None,
+            spike_filter_enabled=spike_filter_enabled,
+        )
+
+    def execute_recovery(self, plan: RecoveryPlan) -> RecoveryReport:
+        """Apply a planned recovery through the fenced idempotent WAL path."""
+        return self._reconciler.execute_recovery(plan)
+
+    def retry_recovery(self, recovery_id: str) -> RecoveryReport:
+        """Retry a recovery idempotently without re-posting accounts."""
+        return self._reconciler.retry_recovery(recovery_id)
+
+    def reconcile_retraction(
+        self,
+        batch_id: str,
+        *,
+        recovery_id: str | None = None,
+        budget: RecoveryBudget | None = None,
+        expected_revision: int | None = None,
+        candidate_ids: Iterable[str] | None = None,
+        spike_filter_enabled: bool = True,
+        apply: bool = True,
+    ) -> RecoveryReport | RecoveryPlan:
+        """Recompute the frozen suffix at the retraction entry and reconcile.
+
+        The retracted wrong batch and curated abnormal spikes are excluded;
+        arbitrary splits must match the canonical clean settlement. Under-cure
+        warnings are updated from the recomputed verdicts, retries deduplicate,
+        and a newer policy revision fences stale results out of the ledger.
+        """
+        target = self._ledger.get_batch(batch_id)
+        if target is None:
+            raise ValueError(f"unknown batch_id: {batch_id}")
+
+        explicit_ids = tuple(candidate_ids) if candidate_ids is not None else None
+        if target.status != "retracted":
+            ret = self.retract_batch(batch_id, expected_revision=expected_revision)
+            expected_revision = ret["revision"]
+            if explicit_ids is None:
+                explicit_ids = tuple(ret.get("frozen_batches", ()))
+        elif explicit_ids is None:
+            explicit_ids = self._retraction_scopes.get(batch_id)
+
+        return self._reconciler.recover(
+            batch_id,
+            recovery_id=recovery_id,
+            budget=budget,
+            expected_revision=expected_revision,
+            candidate_ids=explicit_ids,
+            spike_filter_enabled=spike_filter_enabled,
+            apply=apply,
+        )
+
+    # Descriptive aliases for the retraction entry point.
+    retract_and_reconcile = reconcile_retraction
+    reconcile_after_retraction = reconcile_retraction
+    recompute_after_retraction = reconcile_retraction
+    recover_retraction = reconcile_retraction
 
     def audit_report(self, limit: int = 50) -> AuditTrailReport:
         """Build synchronized audit trail view from WAL ledger and reconciliations."""
@@ -164,4 +352,5 @@ class CureAuditCoordinator:
             state_summary=self._ledger.get_state_summary(), records=tuple(records),
             events=tuple(self._ledger.list_audit_events(limit=limit)),
             frozen_count=frozen_cnt, retracted_count=retracted_cnt,
+            warnings=tuple(self._warning_board.list()),
         )

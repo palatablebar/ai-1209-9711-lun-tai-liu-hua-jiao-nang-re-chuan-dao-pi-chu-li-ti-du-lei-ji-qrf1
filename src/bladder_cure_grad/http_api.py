@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 from .cure_audit_trail.service import CureAuditCoordinator
 from .press_cycle_in.service import PressCycleIngestor
+from .retraction_reconcile.contracts import RecoveryBudget, RecoveryVersionFenceError
 from .vulcan_ledger_wal.contracts import FrozenPolicyError, OptimisticLockError, PolicySnapshot
 from .vulcan_ledger_wal.service import VulcanLedgerStore
 
@@ -20,6 +21,9 @@ REGISTERED_ROUTES = (
     {"method": "POST", "path": "/api/v1/vulcan/batches", "summary": "Ingest and commit curing press batch"},
     {"method": "POST", "path": "/api/v1/vulcan/policies/rollback", "summary": "Rollback policy or retract batch"},
     {"method": "GET", "path": "/api/v1/vulcan/audit", "summary": "Reconciliation records and WAL audit trail"},
+    {"method": "GET", "path": "/api/v1/vulcan/warnings", "summary": "Under-cure warnings updated by recomputation"},
+    {"method": "POST", "path": "/api/v1/vulcan/recovery/reconcile", "summary": "Retraction-entry recompute reconciliation and scoped recovery"},
+    {"method": "POST", "path": "/api/v1/vulcan/recovery/plan", "summary": "Plan budget-adjudicated recovery without ledger writes"},
 )
 
 
@@ -70,13 +74,23 @@ class VulcanServiceApp:
                 "retracted_count": report.retracted_count,
                 "records": [asdict(r) for r in report.records],
                 "events": list(report.events),
+                "warnings": [asdict(w) for w in report.warnings],
             }
+
+        if verb == "GET" and clean_path == "/api/v1/vulcan/warnings":
+            return HTTPStatus.OK, {"warnings": [asdict(w) for w in self._coordinator.warnings]}
 
         if verb == "POST" and clean_path == "/api/v1/vulcan/batches":
             return self._handle_post_batch(body)
 
         if verb == "POST" and clean_path == "/api/v1/vulcan/policies/rollback":
             return self._handle_rollback(body)
+
+        if verb == "POST" and clean_path == "/api/v1/vulcan/recovery/reconcile":
+            return self._handle_recovery_reconcile(body)
+
+        if verb == "POST" and clean_path == "/api/v1/vulcan/recovery/plan":
+            return self._handle_recovery_plan(body)
 
         return HTTPStatus.NOT_FOUND, {"error": "not_found", "path": clean_path, "method": verb}
 
@@ -127,10 +141,16 @@ class VulcanServiceApp:
                 return HTTPStatus.OK, asdict(activated)
 
             if body.get("retract_batch_id"):
+                budget = _budget_from_body(body)
+                reconcile = bool(body.get("reconcile") or body.get("auto_reconcile") or body.get("recompute"))
                 res = self._coordinator.retract_batch(
                     batch_id=str(body["retract_batch_id"]),
                     expected_revision=rev_val,
                     reason=reason,
+                    reconcile=reconcile,
+                    recovery_id=body.get("recovery_id"),
+                    recovery_budget=budget,
+                    spike_filter_enabled=bool(body.get("spike_filter", True)),
                 )
                 return HTTPStatus.OK, res
 
@@ -145,6 +165,73 @@ class VulcanServiceApp:
             return HTTPStatus.CONFLICT, {"error": "conflict", "detail": str(err)}
         except (KeyError, TypeError, ValueError) as err:
             return HTTPStatus.BAD_REQUEST, {"error": "bad_request", "detail": str(err)}
+
+    def _handle_recovery_reconcile(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            batch_id = str(body.get("retract_batch_id") or body.get("batch_id") or "")
+            if not batch_id:
+                raise ValueError("retract_batch_id (or batch_id) is required")
+            budget = _budget_from_body(body)
+            exp_rev = body.get("expected_revision")
+            candidate_ids = body.get("candidate_ids")
+            report = self._coordinator.reconcile_retraction(
+                batch_id,
+                recovery_id=body.get("recovery_id"),
+                budget=budget,
+                expected_revision=int(exp_rev) if exp_rev is not None else None,
+                candidate_ids=list(candidate_ids) if isinstance(candidate_ids, list) else None,
+                spike_filter_enabled=bool(body.get("spike_filter", True)),
+                apply=bool(body.get("apply", True)),
+            )
+            return HTTPStatus.OK, asdict(report)
+        except RecoveryVersionFenceError as err:
+            return HTTPStatus.CONFLICT, {"error": "version_fence", "detail": str(err)}
+        except (OptimisticLockError, FrozenPolicyError) as err:
+            return HTTPStatus.CONFLICT, {"error": "conflict", "detail": str(err)}
+        except (KeyError, TypeError, ValueError) as err:
+            return HTTPStatus.BAD_REQUEST, {"error": "bad_request", "detail": str(err)}
+
+    def _handle_recovery_plan(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            batch_id = str(body.get("retract_batch_id") or body.get("batch_id") or "")
+            if not batch_id:
+                raise ValueError("retract_batch_id (or batch_id) is required")
+            budget = _budget_from_body(body)
+            exp_rev = body.get("expected_revision")
+            candidate_ids = body.get("candidate_ids")
+            plan = self._coordinator.plan_recovery(
+                batch_id,
+                recovery_id=body.get("recovery_id"),
+                budget=budget,
+                expected_revision=int(exp_rev) if exp_rev is not None else None,
+                candidate_ids=list(candidate_ids) if isinstance(candidate_ids, list) else None,
+                spike_filter_enabled=bool(body.get("spike_filter", True)),
+            )
+            return HTTPStatus.OK, asdict(plan)
+        except RecoveryVersionFenceError as err:
+            return HTTPStatus.CONFLICT, {"error": "version_fence", "detail": str(err)}
+        except (OptimisticLockError, FrozenPolicyError) as err:
+            return HTTPStatus.CONFLICT, {"error": "conflict", "detail": str(err)}
+        except (KeyError, TypeError, ValueError) as err:
+            return HTTPStatus.BAD_REQUEST, {"error": "bad_request", "detail": str(err)}
+
+
+def _budget_from_body(body: dict[str, Any]) -> RecoveryBudget | None:
+    """Build a RecoveryBudget from either ``budget`` or top-level limit keys."""
+    raw = body.get("recovery_budget") or body.get("budget")
+    if not isinstance(raw, dict):
+        raw = {
+            key: body[key]
+            for key in (
+                "max_elapsed_ms", "max_peak_memory_kib", "max_batches",
+                "max_samples", "spike_z_threshold", "spike_min_group_size",
+            )
+            if key in body
+        }
+    if not raw:
+        return None
+    allowed = {field for field in RecoveryBudget.__dataclass_fields__}
+    return RecoveryBudget(**{k: v for k, v in raw.items() if k in allowed})
 
 
 def create_http_server(host: str = "0.0.0.0", port: int = 8000, db_path: str | None = None) -> ThreadingHTTPServer:

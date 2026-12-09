@@ -11,7 +11,8 @@ All domain modules reside under `src/bladder_cure_grad/` and interact solely thr
 5. `cure_eta_accum` (`thermal_exact_red`, `vulcan_ledger_wal`): Evaluates piecewise heat-equivalent reaction gradients, sums micro-batch gradients before unified normalization, applies L2 norm clipping, and computes versioned step decay.
 6. `undercure_arbiter` (`cure_eta_accum`, `thermal_exact_red`, `vulcan_ledger_wal`): Gates under-cured press batches, separates slow-heating thick-shoulder long-tail cavities (down-weighted) from faulty probes (quarantined), and validates cross-batch parity.
 7. `cure_audit_trail` (`press_cycle_in`, `cavity_zero_mask`, `thermal_exact_red`, `cure_eta_accum`, `undercure_arbiter`, `vulcan_ledger_wal`): Coordinates end-to-end batch commit, reconciliation diffs, rollback freeze propagation, and audit log queries.
-8. `cavity_fuzz_bench` (`press_cycle_in` .. `cure_audit_trail`): Runs five-way numerical equivalence checks and linear `O(N)` memory/throughput benchmarks via `tracemalloc`.
+8. `retraction_reconcile` (`press_cycle_in`, `cavity_zero_mask`, `thermal_exact_red`, `cure_eta_accum`, `undercure_arbiter`, `vulcan_ledger_wal`): At the retraction entry, curates abnormal spikes, replays the clean frozen suffix from the restored checkpoint, verifies arbitrary-split parity against the one-shot clean settlement, maintains the under-cure warning board, and executes budget-adjudicated, idempotent, revision-fenced recovery scopes via the WAL `recovery_runs`/`batch_sources` tables.
+9. `cavity_fuzz_bench` (`press_cycle_in` .. `cure_audit_trail`, `retraction_reconcile`): Runs five-way numerical equivalence checks and linear `O(N)` memory/throughput benchmarks via `tracemalloc`.
 
 ## 2. Version Propagation & Freeze Invariant
 

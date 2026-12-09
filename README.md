@@ -9,9 +9,21 @@ Pure Python 3.11 standard-library engine for tire curing press bladder steam/nit
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m bladder_cure_grad.cli demo
+PYTHONPATH=src python3 -m bladder_cure_grad.cli recovery-demo
 PYTHONPATH=src python3 -m bladder_cure_grad.cli bench --items 1500 --batch-size 50
 PYTHONPATH=src python3 -m bladder_cure_grad.cli fault-replay
 PYTHONPATH=src python3 -m bladder_cure_grad.cli serve --host 0.0.0.0 --port 8000
+```
+
+Retraction reconciliation can also be driven over HTTP:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/v1/vulcan/policies/rollback \
+  -H 'Content-Type: application/json' \
+  -d '{"retract_batch_id":"bad-batch","reconcile":true}'
+curl -s -X POST http://127.0.0.1:8000/api/v1/vulcan/recovery/reconcile \
+  -H 'Content-Type: application/json' -d '{"retract_batch_id":"bad-batch"}'
+curl -s http://127.0.0.1:8000/api/v1/vulcan/warnings
 ```
 
 ## Container Deployment
@@ -30,4 +42,5 @@ curl -s http://127.0.0.1:18400/healthz
 - `undercure_arbiter`: Under-cure equivalent threshold gate, outlier cavity down-weighting/quarantine, and cross-batch parity check.
 - `vulcan_ledger_wal`: SQLite WAL curing policy version ledger, checkpoint snapshots, idempotent commits, and optimistic-lock rollback.
 - `cure_audit_trail`: Pre/post parity reconciliation summary, audit trail persistence, and rollback/retraction freeze propagation.
+- `retraction_reconcile`: Retraction-entry recompute reconciliation — deterministic abnormal-spike curation, clean-settlement replay from the restored checkpoint, arbitrary-split parity against the one-shot clean settlement, under-cure warning updates, idempotent fenced recovery runs, and budget-adjudicated restore scope (time/peak-memory caps).
 - `cavity_fuzz_bench`: Five-way execution parity verifier and linear `O(N)` `tracemalloc` benchmark runner.
