@@ -1,0 +1,21 @@
+{
+  "policy_version": "vulcan-2026.1",
+  "window_allow_late_ms": 15000,
+  "sentinel_value": -9999.0,
+  "min_scale_floor": 1e-6,
+  "fixed_scale": 100000000,
+  "activation_temp_c": 135.0,
+  "overcure_temp_c": 195.0,
+  "activation_energy_j": 84500.0,
+  "gas_constant": 8.314462618,
+  "ref_temp_c": 165.0,
+  "base_eta": 0.045,
+  "step_decay": 0.08,
+  "max_grad_norm": 4.0,
+  "ridge_l2": 0.005,
+  "undercure_min_eq": 0.82,
+  "outlier_z_threshold": 4.5,
+  "long_tail_z_threshold": 2.4,
+  "long_tail_weight": 0.35,
+  "parity_tolerance": 1e-7
+}
